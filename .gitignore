@@ -18,6 +18,11 @@ frontend/dist/
 *.db
 *.sqlite
 
+# Pesos de modelo de LLM (Ollama) — vivem só no PVC/volume, nunca no repositório
+*.gguf
+*.bin
+ollama-models/
+
 # OS
 .DS_Store
 Thumbs.db

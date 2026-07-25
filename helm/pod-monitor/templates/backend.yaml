@@ -61,6 +61,20 @@ spec:
             - name: DOCKER_HOSTS
               value: {{ .Values.backend.docker.hosts | quote }}
             {{- end }}
+            {{- if .Values.openwebui.enabled }}
+            - name: OPENWEBUI_URL
+              value: "http://openwebui-svc:8080"
+            - name: CHAT_MODEL
+              value: {{ .Values.ollama.model | quote }}
+            {{- if .Values.openwebui.apiKeySecret }}
+            - name: OPENWEBUI_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.openwebui.apiKeySecret }}
+                  key: api-key
+                  optional: true
+            {{- end }}
+            {{- end }}
             {{- with .Values.backend.env }}
             {{- toYaml . | nindent 12 }}
             {{- end }}

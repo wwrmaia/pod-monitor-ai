@@ -131,6 +131,56 @@ storage:
   className: ""
   size: 5Gi
 
+# ── Chat de IA (Ollama + OpenWebUI) ────────────────────────────────────────────
+# Ambos rodam apenas internamente ao cluster (sem Ingress) — o backend é o único
+# ponto de contato, fazendo proxy do chat e aplicando o kill-switch de admin.
+ollama:
+  enabled: false
+  image: ollama/ollama:latest
+  # Modelo baixado automaticamente pelo Job de pull pós-instalação/upgrade.
+  model: "llama3.2:1b"
+  # Storage dedicado ao Ollama — bem maior que o `storage.size` compartilhado
+  # (usado por Postgres), pois pesos de modelo ocupam vários GB cada.
+  storage:
+    size: 20Gi
+  resources:
+    requests:
+      cpu: "2"
+      memory: 4Gi
+    limits:
+      cpu: "4"
+      memory: 8Gi
+  # Desligado por padrão (minikube/CPU-only). Habilite em um cluster com node
+  # pool de GPU adicionando o resource abaixo via backend.env-style override
+  # ou customizando este template diretamente.
+  gpu:
+    enabled: false
+
+openwebui:
+  enabled: false
+  image: ghcr.io/open-webui/open-webui:main
+  # Alcançável apenas pelo backend (ver NetworkPolicy nativa em k8s/network-policy.yaml).
+  # Sem exposição pública, por isso o próprio login do OpenWebUI fica desligado.
+  auth: false
+  # IMPORTANTE: mesmo com auth=false, a API /api/chat/completions exige um
+  # Bearer token (confirmado em teste — retorna 401 sem ele). Depois do
+  # primeiro deploy, crie o usuário inicial e gere o token (ver comentário de
+  # bootstrap em templates/openwebui.yaml), salve-o num Secret com a chave
+  # "api-key" e aponte o nome dele aqui para o backend usar via secretKeyRef.
+  apiKeySecret: ""
+  storage:
+    # Guarda o banco interno (usuários/API keys) e o cache do modelo de
+    # embeddings — precisa sobreviver a restarts do pod (ver comentário no
+    # template). 2Gi cobre a SQLite do OpenWebUI + o modelo MiniLM (~90MB).
+    size: 2Gi
+  resources:
+    requests:
+      cpu: 200m
+      memory: 512Mi
+    limits:
+      cpu: 500m
+      memory: 1Gi
+
 # Standard Kubernetes Ingress (nginx, Traefik, AGIC, ALB, etc.)
 ingress:
   enabled: true

@@ -2706,6 +2706,165 @@ function TopoGraph({ nodes, edges, lang }) {
   )
 }
 
+// ── Chat de IA (widget flutuante) ──────────────────────────────────────────────
+
+function ChatWidget({ lang, userPref, cluster, namespace }) {
+  const t = useT(lang)
+  const [killSwitchOn, setKillSwitchOn] = useState(false)
+  const [open,     setOpen]     = useState(false)
+  const [messages, setMessages] = useState([])
+  const [input,    setInput]    = useState('')
+  const [loading,  setLoading]  = useState(false)
+  const [error,    setError]    = useState('')
+  const [contextEnabled, setContextEnabled] = useState(true)
+  const [sessionId] = useState(() => {
+    let id = localStorage.getItem('pm_ai_chat_session')
+    if (!id) { id = Math.random().toString(16).slice(2); localStorage.setItem('pm_ai_chat_session', id) }
+    return id
+  })
+  const bodyRef = useRef(null)
+
+  useEffect(() => {
+    let cancelled = false
+    async function checkStatus() {
+      try {
+        const { data } = await axios.get('/api/chat/status')
+        if (!cancelled) setKillSwitchOn(!!data.enabled)
+      } catch { if (!cancelled) setKillSwitchOn(false) }
+    }
+    checkStatus()
+    const interval = setInterval(checkStatus, 60_000)
+    return () => { cancelled = true; clearInterval(interval) }
+  }, [])
+
+  useEffect(() => {
+    if (!open || !killSwitchOn) return
+    axios.get(`/api/chat/history?session_id=${sessionId}`)
+      .then(({ data }) => setMessages(data || []))
+      .catch(() => {})
+  }, [open, killSwitchOn, sessionId])
+
+  useEffect(() => {
+    if (bodyRef.current) bodyRef.current.scrollTop = bodyRef.current.scrollHeight
+  }, [messages, open])
+
+  async function sendMessage() {
+    const text = input.trim()
+    if (!text || loading) return
+    setInput('')
+    setError('')
+    setMessages(m => [...m, { role: 'user', content: text }])
+    setLoading(true)
+    try {
+      const payload = { session_id: sessionId, message: text }
+      if (contextEnabled && cluster) {
+        payload.cluster = cluster
+        if (namespace) payload.namespace = namespace
+      }
+      const { data } = await axios.post('/api/chat', payload)
+      setMessages(m => [...m, { role: 'assistant', content: data.reply }])
+    } catch (err) {
+      setError(err.response?.status === 503 ? t('aiChatDisabledNotice') : t('aiChatError'))
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  async function clearHistory() {
+    try { await axios.delete(`/api/chat/history?session_id=${sessionId}`) } catch {}
+    setMessages([])
+  }
+
+  if (!killSwitchOn || !userPref) return null
+
+  return (
+    <div style={{ position: 'fixed', bottom: 20, right: 20, zIndex: 1000 }}>
+      {open && (
+        <div style={{
+          width: 320, height: 420, marginBottom: 12, display: 'flex', flexDirection: 'column',
+          background: 'var(--surface-overlay)', color: 'var(--text-1)', border: '1px solid var(--border)', borderRadius: 12,
+          boxShadow: '0 8px 24px rgba(0,0,0,0.3)', overflow: 'hidden',
+        }}>
+          <div style={{ padding: '10px 12px', borderBottom: '1px solid var(--border)' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <strong style={{ fontSize: 13 }}>{t('aiChatBubbleTitle')}</strong>
+              <div style={{ display: 'flex', gap: 8 }}>
+                <button onClick={clearHistory} title={t('aiChatClearHistory')} style={{ background: 'none', border: 'none', color: 'var(--text-3)', cursor: 'pointer', fontSize: 12 }}>⟲</button>
+                <button onClick={() => setOpen(false)} style={{ background: 'none', border: 'none', color: 'var(--text-3)', cursor: 'pointer', fontSize: 14 }}>×</button>
+              </div>
+            </div>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 4 }}>
+              <span style={{ fontSize: 10, color: 'var(--text-3)' }}>
+                {contextEnabled && cluster ? `${cluster}${namespace ? '/' + namespace : ''}` : t('aiChatNoContext')}
+              </span>
+              <label style={{ fontSize: 10, color: 'var(--text-3)', display: 'flex', alignItems: 'center', gap: 4, cursor: 'pointer' }} title={t('aiChatContextToggleHint')}>
+                <input type='checkbox' checked={contextEnabled} onChange={e => setContextEnabled(e.target.checked)} />
+                {t('aiChatContextToggle')}
+              </label>
+            </div>
+          </div>
+          <div ref={bodyRef} style={{ flex: 1, overflowY: 'auto', padding: 10, display: 'flex', flexDirection: 'column', gap: 8 }}>
+            {messages.length === 0 && <div style={{ color: 'var(--text-3)', fontSize: 12 }}>{t('aiChatWelcome')}</div>}
+            {messages.map((m, i) => (
+              <div key={i} style={{
+                alignSelf: m.role === 'user' ? 'flex-end' : 'flex-start',
+                background: m.role === 'user' ? 'var(--accent)' : 'var(--ctrl-bg)',
+                color: m.role === 'user' ? '#fff' : 'var(--text-1)',
+                padding: '6px 10px', borderRadius: 10, maxWidth: '85%', fontSize: 12, whiteSpace: 'pre-wrap',
+              }}>
+                {m.content}
+              </div>
+            ))}
+            {loading && <div style={{ color: 'var(--text-3)', fontSize: 12 }}>{t('aiChatThinking')}</div>}
+            {error && <div style={{ color: 'var(--alert)', fontSize: 12 }}>{error}</div>}
+          </div>
+          <div style={{ padding: 8, borderTop: '1px solid var(--border)', display: 'flex', gap: 6 }}>
+            <input
+              type='text'
+              value={input}
+              placeholder={t('aiChatPlaceholder')}
+              onChange={e => setInput(e.target.value)}
+              onKeyDown={e => { if (e.key === 'Enter') sendMessage() }}
+              style={{
+                flex: 1, fontSize: 12, padding: '6px 8px', borderRadius: 6,
+                background: 'var(--input-bg)', color: 'var(--text-1)',
+                border: '1px solid var(--border-input)',
+              }}
+            />
+            <button className='admin-btn' onClick={sendMessage} disabled={loading || !input.trim()}>
+              {t('aiChatSend')}
+            </button>
+          </div>
+        </div>
+      )}
+      <button
+        onClick={() => setOpen(o => !o)}
+        title={t('aiChatBubbleTitle')}
+        style={{
+          width: 52, height: 52, borderRadius: '50%', border: 'none', cursor: 'pointer',
+          background: 'var(--accent)', color: '#fff', display: 'flex', alignItems: 'center', justifyContent: 'center',
+          boxShadow: '0 4px 12px rgba(0,0,0,0.3)', marginLeft: 'auto',
+        }}>
+        <svg viewBox='0 0 24 24' width='24' height='24' fill='none' stroke='currentColor' strokeWidth='2'>
+          <path d='M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z'/>
+        </svg>
+      </button>
+    </div>
+  )
+}
+
+// Registrado no escopo do módulo (não dentro de um useEffect do componente
+// App) para já estar ativo antes de qualquer efeito de componente filho rodar.
+// O React executa useEffect de filhos ANTES do useEffect do pai no mesmo
+// commit — como ChatWidget dispara sua checagem de status já no mount, um
+// interceptor registrado só dentro de App() chegava tarde demais para essa
+// primeira chamada, que saía sem o header Authorization (401 espúrio).
+axios.interceptors.request.use(cfg => {
+  const stored = localStorage.getItem('pm_token')
+  if (stored) cfg.headers.Authorization = `Bearer ${stored}`
+  return cfg
+})
+
 // ── App principal ─────────────────────────────────────────────────────────────
 export default function App() {
   // Auth
@@ -2727,6 +2886,13 @@ export default function App() {
   useEffect(() => { localStorage.setItem('pm_lang', lang) }, [lang])
   const t = useT(lang)
 
+  // Chat de IA — preferência por usuário (o kill-switch de admin é checado dentro do próprio ChatWidget)
+  const [aiChatUserPref, setAiChatUserPref] = useState(() => {
+    const stored = localStorage.getItem('pm_ai_chat_enabled')
+    return stored === null ? true : stored === 'true'
+  })
+  useEffect(() => { localStorage.setItem('pm_ai_chat_enabled', String(aiChatUserPref)) }, [aiChatUserPref])
+
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme)
   }, [theme])
@@ -2746,13 +2912,10 @@ export default function App() {
     return () => document.removeEventListener('mousedown', handleClickOutside)
   }, [])
 
-  // Configura axios com token
+  // Interceptor de request (anexa o token) já é registrado no escopo do
+  // módulo, acima — aqui só o de resposta, que depende de `logout()` (função
+  // do componente) e por isso precisa mesmo ficar num useEffect.
   useEffect(() => {
-    const interceptor = axios.interceptors.request.use(cfg => {
-      const stored = localStorage.getItem('pm_token')
-      if (stored) cfg.headers.Authorization = `Bearer ${stored}`
-      return cfg
-    })
     const respInterceptor = axios.interceptors.response.use(
       r => r,
       err => {
@@ -2761,7 +2924,6 @@ export default function App() {
       }
     )
     return () => {
-      axios.interceptors.request.eject(interceptor)
       axios.interceptors.response.eject(respInterceptor)
     }
   }, [])
@@ -2949,6 +3111,7 @@ export default function App() {
         loadWebhooks()
         loadThresholds()
         fetchAudit()
+        loadChatSettings()
       }
     }
   }, [activeTab])
@@ -3553,6 +3716,26 @@ export default function App() {
     } catch {}
   }
 
+  // chat de IA — kill-switch de admin
+  const [chatAdminEnabled, setChatAdminEnabled] = useState(false)
+  const [chatAdminLoading, setChatAdminLoading] = useState(false)
+  const [chatAdminMsg,     setChatAdminMsg]     = useState({ type: '', text: '' })
+
+  async function loadChatSettings() {
+    try { const { data } = await axios.get('/api/admin/chat/settings'); setChatAdminEnabled(!!data.enabled) } catch {}
+  }
+
+  async function saveChatSettings() {
+    setChatAdminLoading(true); setChatAdminMsg({ type: '', text: '' })
+    try {
+      const { data } = await axios.post('/api/admin/chat/settings', { enabled: chatAdminEnabled })
+      setChatAdminEnabled(!!data.enabled)
+      setChatAdminMsg({ type: 'ok', text: t('chatAdminSaved') })
+    } catch (err) {
+      setChatAdminMsg({ type: 'error', text: err.response?.data || t('chatAdminError') })
+    } finally { setChatAdminLoading(false) }
+  }
+
   // session timeout warning
   const [sessionWarning, setSessionWarning] = useState(null) // minutos restantes
 
@@ -3717,6 +3900,16 @@ export default function App() {
             title='Switch language / Trocar idioma'
             style={{ fontSize: 12, fontWeight: 700, letterSpacing: '0.04em', minWidth: 34 }}>
             {lang === 'pt' ? 'EN' : 'PT'}
+          </button>
+
+          <button
+            className='theme-toggle'
+            onClick={() => setAiChatUserPref(v => !v)}
+            title={t('aiChatToggleHint')}
+            aria-pressed={aiChatUserPref}>
+            <svg viewBox='0 0 24 24' fill={aiChatUserPref ? 'currentColor' : 'none'} stroke='currentColor' strokeWidth='2'>
+              <path d='M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z'/>
+            </svg>
           </button>
 
           <button
@@ -5008,6 +5201,23 @@ export default function App() {
               </div>
             </div>
 
+            {/* Chat de IA — kill-switch */}
+            <div className='admin-step active' style={{ marginBottom: '1.5rem' }}>
+              <div className='admin-step-title'>{t('chatAdminTitle')}</div>
+              <div className='admin-step-body'>
+                <p style={{ color: 'var(--text-3)', fontSize: 12, marginBottom: '1rem' }}>{t('chatAdminSubtitle')}</p>
+                {chatAdminMsg.text && <div className={`admin-msg ${chatAdminMsg.type}`} style={{ marginBottom: '1rem' }}>{chatAdminMsg.text}</div>}
+                <label style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: '1rem', fontSize: 13 }}>
+                  <input type='checkbox' checked={chatAdminEnabled}
+                    onChange={e => setChatAdminEnabled(e.target.checked)} />
+                  {t('chatAdminEnableLabel')}
+                </label>
+                <button className='admin-btn' onClick={saveChatSettings} disabled={chatAdminLoading}>
+                  {chatAdminLoading ? t('chatAdminSaving') : t('chatAdminSave')}
+                </button>
+              </div>
+            </div>
+
             {/* Webhooks */}
             <div className='admin-step active' style={{ marginBottom: '1.5rem' }}>
               <div className='admin-step-title'>{t('webhooksTitle')}</div>
@@ -5129,6 +5339,9 @@ export default function App() {
 
       </main>
       </div>
+      {user?.role !== 'dev' && (
+        <ChatWidget lang={lang} userPref={aiChatUserPref} cluster={cluster} namespace={namespace} />
+      )}
     </div>
   )
 }

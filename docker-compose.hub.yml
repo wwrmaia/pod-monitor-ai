@@ -40,6 +40,43 @@ services:
       retries: 5
       start_period: 15s
 
+  ollama:
+    image: ollama/ollama:latest
+    container_name: pod-monitor-ollama
+    restart: unless-stopped
+    volumes:
+      - ollama-data:/root/.ollama
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:11434/"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+
+  ollama-pull:
+    image: ollama/ollama:latest
+    container_name: pod-monitor-ollama-pull
+    restart: "no"
+    command: ["pull", "llama3.2:1b"]
+    environment:
+      - OLLAMA_HOST=http://ollama:11434
+    depends_on:
+      ollama:
+        condition: service_healthy
+
+  openwebui:
+    image: ghcr.io/open-webui/open-webui:main
+    container_name: pod-monitor-openwebui
+    restart: unless-stopped
+    environment:
+      - OLLAMA_BASE_URL=http://ollama:11434
+      # OpenWebUI não é exposto publicamente (sem porta mapeada) — só o
+      # backend fala com ele na rede interna do compose, daí WEBUI_AUTH=false.
+      - WEBUI_AUTH=false
+    depends_on:
+      ollama:
+        condition: service_healthy
+
   backend:
     image: wwrmaia/pod-monitor-backend:latest
     pull_policy: always
@@ -50,11 +87,15 @@ services:
       - KUBECONFIG=/data/kubeconfig
       - JWT_SECRET=${JWT_SECRET:-pod-monitor-secret-change-me}
       - FRONTEND_ORIGIN=${FRONTEND_ORIGIN:-}
+      - OPENWEBUI_URL=http://openwebui:8080
+      - CHAT_MODEL=${CHAT_MODEL:-llama3.2:1b}
     volumes:
       - backend-data:/data
     depends_on:
       postgres:
         condition: service_healthy
+      openwebui:
+        condition: service_started
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://localhost:8080/healthz"]
       interval: 30s
@@ -78,3 +119,4 @@ services:
 volumes:
   postgres-data:
   backend-data:
+  ollama-data:

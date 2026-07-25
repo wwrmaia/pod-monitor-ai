@@ -1,0 +1,25 @@
+{{- if and .Values.ollama.enabled .Values.openwebui.enabled }}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: ollama-pull-job
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "pod-monitor.labels" . | nindent 4 }}
+  annotations:
+    "helm.sh/hook": post-install,post-upgrade
+    "helm.sh/hook-weight": "5"
+    "helm.sh/hook-delete-policy": hook-succeeded
+spec:
+  backoffLimit: 3
+  template:
+    spec:
+      restartPolicy: OnFailure
+      containers:
+        - name: ollama-pull
+          image: {{ .Values.ollama.image }}
+          command: ["ollama", "pull", {{ .Values.ollama.model | quote }}]
+          env:
+            - name: OLLAMA_HOST
+              value: "http://ollama-svc:11434"
+{{- end }}

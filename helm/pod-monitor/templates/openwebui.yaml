@@ -1,0 +1,104 @@
+{{- if .Values.openwebui.enabled }}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: openwebui-data
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "pod-monitor.labels" . | nindent 4 }}
+spec:
+  accessModes:
+    - ReadWriteOnce
+  {{- if .Values.storage.className }}
+  storageClassName: {{ .Values.storage.className }}
+  {{- end }}
+  resources:
+    requests:
+      # Guarda o banco interno do OpenWebUI (usuários/API keys) e o cache do
+      # modelo de embeddings baixado do HuggingFace no primeiro start — sem
+      # isso (emptyDir), qualquer recriação do pod perde o admin/API key
+      # (invalidando openwebui.apiKeySecret) e refaz o download de ~7min do zero.
+      storage: {{ .Values.openwebui.storage.size }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: openwebui
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "pod-monitor.labels" . | nindent 4 }}
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: openwebui
+  template:
+    metadata:
+      labels:
+        app: openwebui
+    spec:
+      containers:
+        - name: openwebui
+          image: {{ .Values.openwebui.image }}
+          ports:
+            - containerPort: 8080
+          env:
+            - name: OLLAMA_BASE_URL
+              value: "http://ollama-svc:11434"
+            - name: WEBUI_AUTH
+              value: {{ .Values.openwebui.auth | quote }}
+            {{- if .Values.openwebui.apiKeySecret }}
+            # Chave fixa de assinatura dos JWTs — sem ela, tokens ficam
+            # inválidos a cada restart do processo (ver bootstrap no template
+            # nativo k8s/openwebui.yaml).
+            - name: WEBUI_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.openwebui.apiKeySecret }}
+                  key: webui-secret-key
+                  optional: true
+            {{- end }}
+          volumeMounts:
+            - name: openwebui-data
+              mountPath: /app/backend/data
+          resources:
+            {{- toYaml .Values.openwebui.resources | nindent 12 }}
+          # No primeiro start, o OpenWebUI baixa um modelo de embeddings do
+          # HuggingFace (RAG/Knowledge) antes de abrir a porta 8080 — pode levar
+          # vários minutos. O startupProbe evita que liveness/readiness matem o
+          # container no meio desse boot a frio.
+          startupProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            failureThreshold: 30
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            periodSeconds: 30
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            periodSeconds: 15
+      volumes:
+        - name: openwebui-data
+          persistentVolumeClaim:
+            claimName: openwebui-data
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: openwebui-svc
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "pod-monitor.labels" . | nindent 4 }}
+spec:
+  selector:
+    app: openwebui
+  ports:
+    - port: 8080
+      targetPort: 8080
+{{- end }}

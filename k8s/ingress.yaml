@@ -2,7 +2,7 @@ apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
   name: pod-monitor-ingress
-  namespace: pod-monitor
+  namespace: pod-monitor-ai
   annotations:
     # ── TLS / HTTPS ───────────────────────────────────────────────────────────
     # Redireciona HTTP → HTTPS automaticamente quando TLS estiver configurado.
@@ -35,9 +35,9 @@ spec:
   # tls:
   #   - secretName: pod-monitor-tls
   #     hosts:
-  #       - pod-monitor.local
+  #       - pod-monitor-ai.local
   rules:
-    - host: pod-monitor.local
+    - host: pod-monitor-ai.local
       http:
         paths:
           - path: /api

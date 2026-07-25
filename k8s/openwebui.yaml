@@ -1,0 +1,131 @@
+# ── Bootstrap obrigatório antes do primeiro uso ────────────────────────────
+# `WEBUI_AUTH=false` dispensa a TELA de login do OpenWebUI, mas a API
+# /api/chat/completions continua exigindo um Bearer token válido mesmo assim
+# (testado e confirmado — retorna 401 sem ele). É preciso:
+#   1. Definir uma WEBUI_SECRET_KEY fixa (abaixo, via Secret) — sem isso, o
+#      OpenWebUI assina os JWTs com uma chave aleatória gerada a cada restart
+#      do processo, invalidando qualquer token emitido anteriormente mesmo que
+#      o banco de usuários tenha persistido no PVC (testado e confirmado: o
+#      restart não pediu onboarding de novo, mas o token antigo ainda deu 401).
+#   2. Criar o primeiro usuário (vira admin automaticamente) e guardar o
+#      token dele no mesmo Secret, referenciado por OPENWEBUI_API_KEY no
+#      backend.yaml. Sem isso, POST /api/chat sempre falha com 502.
+#
+# Rodar uma única vez, após o Deployment abaixo estar Ready:
+#   SECRET_KEY=$(openssl rand -base64 32)
+#   kubectl create secret generic openwebui-secrets -n pod-monitor-ai \
+#     --from-literal=webui-secret-key="$SECRET_KEY"
+#   kubectl rollout restart deployment/openwebui -n pod-monitor-ai
+#   kubectl wait --for=condition=Ready pod -n pod-monitor-ai -l app=openwebui --timeout=600s
+#   kubectl port-forward -n pod-monitor-ai svc/openwebui-svc 8080:8080 &
+#   TOKEN=$(curl -s http://localhost:8080/api/v1/auths/signup \
+#     -H 'Content-Type: application/json' \
+#     -d '{"name":"pod-monitor-ai","email":"admin@pod-monitor-ai.local","password":"TROQUE_ESTA_SENHA"}' \
+#     | python3 -c "import json,sys;print(json.load(sys.stdin)['token'])")
+#   kubectl patch secret openwebui-secrets -n pod-monitor-ai --type=merge \
+#     -p "{\"stringData\":{\"api-key\":\"$TOKEN\"}}"
+#   kubectl rollout restart deployment/backend -n pod-monitor-ai
+#
+# Limitação conhecida: esse token de sessão expira em ~28 dias (visto no
+# `exp` do JWT). A feature de API keys não-expiráveis do OpenWebUI vem
+# desabilitada por padrão (`features.api_keys: false`, confirmado via
+# GET /api/v1/auths/api_key → 403) — habilitá-la e gerar uma key permanente
+# fica como melhoria futura antes de uso real/produtivo.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: openwebui-data
+  namespace: pod-monitor-ai
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      # Guarda o banco interno do OpenWebUI (usuários/API keys) e o cache do
+      # modelo de embeddings baixado do HuggingFace no primeiro start — sem
+      # isso (emptyDir), qualquer recriação do pod perde o admin/API key
+      # (invalidando OPENWEBUI_API_KEY) e refaz o download de ~7min do zero.
+      storage: 2Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: openwebui
+  namespace: pod-monitor-ai
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: openwebui
+  template:
+    metadata:
+      labels:
+        app: openwebui
+    spec:
+      containers:
+        - name: openwebui
+          image: ghcr.io/open-webui/open-webui:main
+          ports:
+            - containerPort: 8080
+          env:
+            - name: OLLAMA_BASE_URL
+              value: http://ollama-svc:11434
+            # Desabilita só a TELA de login do OpenWebUI — a API continua
+            # exigindo Bearer token independentemente disso. Ver bootstrap acima.
+            - name: WEBUI_AUTH
+              value: "false"
+            # Chave fixa de assinatura dos JWTs — sem ela, tokens emitidos
+            # ficam inválidos a cada restart do processo (ver bootstrap acima).
+            - name: WEBUI_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: openwebui-secrets
+                  key: webui-secret-key
+                  optional: true
+          volumeMounts:
+            - name: openwebui-data
+              mountPath: /app/backend/data
+          resources:
+            requests:
+              cpu: 200m
+              memory: 512Mi
+            limits:
+              cpu: 500m
+              memory: 1Gi
+          # No primeiro start, o OpenWebUI baixa um modelo de embeddings do
+          # HuggingFace (para o recurso de RAG/Knowledge) antes de abrir a porta
+          # 8080 — isso pode levar vários minutos. Um startupProbe generoso evita
+          # que liveness/readiness matem o container no meio desse boot a frio;
+          # depois do primeiro sucesso, as probes normais assumem.
+          startupProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            failureThreshold: 30
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            periodSeconds: 30
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            periodSeconds: 15
+      volumes:
+        - name: openwebui-data
+          persistentVolumeClaim:
+            claimName: openwebui-data
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: openwebui-svc
+  namespace: pod-monitor-ai
+spec:
+  selector:
+    app: openwebui
+  ports:
+    - port: 8080
+      targetPort: 8080

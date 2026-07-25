@@ -30,13 +30,29 @@ spec:
           ports:
             - containerPort: 8080
           env:
-            - name: DB_PATH
-              value: /data/pod-monitor.db
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: postgres-secret
+                  key: DATABASE_URL
             - name: JWT_SECRET
               valueFrom:
                 secretKeyRef:
                   name: pod-monitor-secrets
                   key: jwt-secret
+            - name: OPENWEBUI_URL
+              value: http://openwebui-svc:8080
+            # Requer bootstrap manual pós-deploy — ver comentário em
+            # k8s/openwebui.yaml (a API do OpenWebUI exige Bearer token mesmo
+            # com WEBUI_AUTH=false).
+            - name: OPENWEBUI_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: openwebui-secrets
+                  key: api-key
+                  optional: true
+            - name: CHAT_MODEL
+              value: "llama3.2:1b"
             # Descomente para habilitar monitoramento Docker externo:
             # - name: DOCKER_HOSTS
             #   value: "host-docker=/var/run/docker.sock"

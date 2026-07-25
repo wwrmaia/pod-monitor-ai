@@ -1,0 +1,99 @@
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: openwebui-data
+  namespace: pod-monitor
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      # Guarda o banco interno do OpenWebUI (usuários/API keys) e o cache do
+      # modelo de embeddings baixado do HuggingFace no primeiro start — sem
+      # isso (emptyDir), qualquer recriação do pod perde o admin/API key
+      # (invalidando OPENWEBUI_API_KEY) e refaz o download de ~7min do zero.
+      storage: 2Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: openwebui
+  namespace: pod-monitor
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: openwebui
+  template:
+    metadata:
+      labels:
+        app: openwebui
+    spec:
+      containers:
+        - name: openwebui
+          image: ghcr.io/open-webui/open-webui:main
+          ports:
+            - containerPort: 8080
+          env:
+            - name: OLLAMA_BASE_URL
+              value: http://ollama-svc:11434
+            # OpenWebUI só é alcançável pelo backend (ver network-policy.yaml),
+            # então seu próprio login/auth não agrega segurança real aqui.
+            - name: WEBUI_AUTH
+              value: "false"
+            # Chave fixa de assinatura dos JWTs — sem ela, tokens emitidos
+            # ficam inválidos a cada restart do processo (ver bootstrap em
+            # k8s/openwebui.yaml).
+            - name: WEBUI_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: openwebui-secrets
+                  key: webui-secret-key
+                  optional: true
+          volumeMounts:
+            - name: openwebui-data
+              mountPath: /app/backend/data
+          resources:
+            requests:
+              cpu: 200m
+              memory: 512Mi
+            limits:
+              cpu: 500m
+              memory: 1Gi
+          # No primeiro start, o OpenWebUI baixa um modelo de embeddings do
+          # HuggingFace (para o recurso de RAG/Knowledge) antes de abrir a porta
+          # 8080 — isso pode levar vários minutos. Um startupProbe generoso evita
+          # que liveness/readiness matem o container no meio desse boot a frio;
+          # depois do primeiro sucesso, as probes normais assumem.
+          startupProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            failureThreshold: 30
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            periodSeconds: 30
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            periodSeconds: 15
+      volumes:
+        - name: openwebui-data
+          persistentVolumeClaim:
+            claimName: openwebui-data
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: openwebui-svc
+  namespace: pod-monitor
+spec:
+  selector:
+    app: openwebui
+  ports:
+    - port: 8080
+      targetPort: 8080

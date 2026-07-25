@@ -16,7 +16,7 @@ apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
   name: backend-allow-frontend-and-ingress
-  namespace: pod-monitor
+  namespace: pod-monitor-ai
 spec:
   podSelector:
     matchLabels:
@@ -46,7 +46,7 @@ apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
   name: frontend-allow-ingress
-  namespace: pod-monitor
+  namespace: pod-monitor-ai
 spec:
   podSelector:
     matchLabels:
@@ -61,3 +61,46 @@ spec:
       ports:
         - protocol: TCP
           port: 80
+---
+# ── OpenWebUI: aceita tráfego apenas do backend ──────────────────────────────
+# Nunca exposto via Ingress — só o backend fala com ele (proxy do chat de IA).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: openwebui-allow-backend
+  namespace: pod-monitor-ai
+spec:
+  podSelector:
+    matchLabels:
+      app: openwebui
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: backend
+      ports:
+        - protocol: TCP
+          port: 8080
+---
+# ── Ollama: aceita tráfego apenas do OpenWebUI ───────────────────────────────
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: ollama-allow-openwebui
+  namespace: pod-monitor-ai
+spec:
+  podSelector:
+    matchLabels:
+      app: ollama
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: openwebui
+      ports:
+        - protocol: TCP
+          port: 11434

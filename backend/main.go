@@ -2374,6 +2374,20 @@ func connectDB(dsn string) bool {
 			events  TEXT NOT NULL DEFAULT 'critical',
 			enabled INTEGER NOT NULL DEFAULT 1
 		)`,
+		`CREATE TABLE IF NOT EXISTS chat_messages (
+			id          BIGSERIAL PRIMARY KEY,
+			username    TEXT NOT NULL,
+			session_id  TEXT NOT NULL DEFAULT '',
+			role        TEXT NOT NULL,
+			content     TEXT NOT NULL,
+			created_at  TEXT NOT NULL DEFAULT to_char(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_chat_user_time    ON chat_messages(username, created_at)`,
+		`CREATE INDEX IF NOT EXISTS idx_chat_session_time ON chat_messages(session_id, created_at)`,
+		`CREATE TABLE IF NOT EXISTS app_settings (
+			key   TEXT PRIMARY KEY,
+			value TEXT NOT NULL DEFAULT ''
+		)`,
 	}
 	for _, s := range stmts {
 		if _, err = conn.Exec(s); err != nil {
@@ -2396,7 +2410,32 @@ func cleanupLoop() {
 		if err == nil {
 			if n, _ := res.RowsAffected(); n > 0 { log.Printf("Limpeza: %d snapshots removidos", n) }
 		}
+		if res, err = db.Exec("DELETE FROM chat_messages WHERE created_at < $1", cutoff); err == nil {
+			if n, _ := res.RowsAffected(); n > 0 { log.Printf("Limpeza: %d mensagens de chat removidas", n) }
+		}
 	}
+}
+
+// ── App settings (chave/valor genérico, ex.: kill-switch do chat) ─────────────
+
+func getAppSetting(key, def string) string {
+	if db == nil { return def }
+	var value string
+	if err := db.QueryRow("SELECT value FROM app_settings WHERE key = $1", key).Scan(&value); err != nil {
+		return def
+	}
+	return value
+}
+
+func setAppSetting(key, value string) error {
+	if db == nil { return fmt.Errorf("banco de dados indisponível") }
+	_, err := db.Exec(`INSERT INTO app_settings (key, value) VALUES ($1, $2)
+		ON CONFLICT (key) DO UPDATE SET value = $2`, key, value)
+	return err
+}
+
+func chatEnabled() bool {
+	return getAppSetting("chat_enabled", "0") == "1"
 }
 
 func newSessionID() string {
@@ -2493,6 +2532,111 @@ func getNodesResources(clients *clusterClients) ([]NodeResources, error) {
 		result = append(result, nr)
 	}
 	return result, nil
+}
+
+// buildChatContext monta um resumo compacto do estado do cluster/namespace
+// selecionado no Monitor, para injetar como mensagem "system" no chat de IA.
+// Retorna ok=false sempre que o contexto não deve ser injetado (nada
+// selecionado, RBAC negado, cluster inexistente ou erro ao consultar a API) —
+// o chat nunca falha por causa disso, só segue sem o grounding.
+//
+// Só administration/reader chegam aqui (dev é bloqueado nas rotas /api/chat*),
+// então devAllowedCluster/devAllowedNamespace abaixo sempre retornam true hoje;
+// mantidas como defesa em profundidade caso essa restrição mude no futuro.
+func buildChatContext(claims *TokenClaims, clusterName, namespace string) (string, bool) {
+	if clusterName == "" {
+		return "", false
+	}
+	if !devAllowedCluster(claims, clusterName) {
+		return "", false
+	}
+	clients, exists := clusters[clusterName]
+	if !exists {
+		return "", false
+	}
+	if namespace != "" && !devAllowedNamespace(claims, namespace) {
+		return "", false
+	}
+
+	pods, err := getPodsResources(clients, namespace)
+	if err != nil {
+		return "", false
+	}
+	nodes, err := getNodesResources(clients)
+	if err != nil {
+		return "", false
+	}
+
+	nodesReady := 0
+	for _, n := range nodes {
+		if n.Status == "Ready" {
+			nodesReady++
+		}
+	}
+
+	var problems []PodResources
+	containerCount := 0
+	type podUsage struct {
+		pod       PodResources
+		cpuMilli  float64
+		memBytes  int64
+	}
+	usage := make([]podUsage, 0, len(pods))
+	for _, p := range pods {
+		if p.Phase != "Running" && p.Phase != "Succeeded" {
+			problems = append(problems, p)
+		}
+		containerCount += len(p.Containers)
+		var cpuMilli float64
+		var memBytes int64
+		for _, c := range p.Containers {
+			cpuMilli += parseQuantityMilli(c.CPUUsage)
+			memBytes += parseQuantityBytes(c.MemoryUsage)
+		}
+		usage = append(usage, podUsage{pod: p, cpuMilli: cpuMilli, memBytes: memBytes})
+	}
+
+	byMem := append([]podUsage(nil), usage...)
+	sort.Slice(byMem, func(i, j int) bool { return byMem[i].memBytes > byMem[j].memBytes })
+	byCPU := append([]podUsage(nil), usage...)
+	sort.Slice(byCPU, func(i, j int) bool { return byCPU[i].cpuMilli > byCPU[j].cpuMilli })
+
+	nsLabel := namespace
+	if nsLabel == "" {
+		nsLabel = "todos"
+	}
+
+	var b strings.Builder
+	fmt.Fprintf(&b, "Contexto do cluster atual (cluster=%s, namespace=%s):\n", clusterName, nsLabel)
+	fmt.Fprintf(&b, "- Nodes: %d total, %d prontos, %d não-prontos.\n", len(nodes), nodesReady, len(nodes)-nodesReady)
+	fmt.Fprintf(&b, "- Pods: %d no total, %d containers no total.\n", len(pods), containerCount)
+	if len(problems) == 0 {
+		b.WriteString("- Nenhum pod com problema encontrado.\n")
+	} else {
+		fmt.Fprintf(&b, "- Pods com problema (até 10 exibidos, %d no total):\n", len(problems))
+		shown := problems
+		if len(shown) > 10 {
+			shown = shown[:10]
+		}
+		for _, p := range shown {
+			fmt.Fprintf(&b, "  - %s/%s — fase: %s — node: %s\n", p.Namespace, p.Name, p.Phase, p.Node)
+		}
+	}
+	if len(byMem) > 0 && byMem[0].memBytes > 0 {
+		b.WriteString("- Top 3 pods por uso de memória:\n")
+		for i := 0; i < len(byMem) && i < 3; i++ {
+			u := byMem[i]
+			fmt.Fprintf(&b, "  - %s/%s — %.0fMi\n", u.pod.Namespace, u.pod.Name, float64(u.memBytes)/(1024*1024))
+		}
+	}
+	if len(byCPU) > 0 && byCPU[0].cpuMilli > 0 {
+		b.WriteString("- Top 3 pods por uso de CPU:\n")
+		for i := 0; i < len(byCPU) && i < 3; i++ {
+			u := byCPU[i]
+			fmt.Fprintf(&b, "  - %s/%s — %.0fm\n", u.pod.Namespace, u.pod.Name, u.cpuMilli)
+		}
+	}
+	return b.String(), true
 }
 
 // ── Admin: lógica ─────────────────────────────────────────────────────────────
@@ -5156,6 +5300,306 @@ func handleQuotas(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(result)
 }
 
+// ── Chat de IA (Ollama/OpenWebUI) ─────────────────────────────────────────────
+
+type chatMsg struct {
+	Role    string `json:"role"`
+	Content string `json:"content"`
+}
+
+// llmClient isola o backend concreto (OpenWebUI hoje, Ollama direto se um dia
+// se optar por remover o OpenWebUI da stack) atrás de uma única chamada.
+type llmClient interface {
+	ChatCompletion(ctx context.Context, model string, messages []chatMsg) (string, error)
+}
+
+type openWebUIClient struct {
+	baseURL    string
+	apiKey     string
+	httpClient *http.Client
+}
+
+func (c *openWebUIClient) ChatCompletion(ctx context.Context, model string, messages []chatMsg) (string, error) {
+	body, _ := json.Marshal(map[string]interface{}{
+		"model":    model,
+		"messages": messages,
+		"stream":   false,
+		// Baixa para reduzir a "criatividade"/aleatoriedade do modelo — em
+		// tarefas que exigem precisão factual (ex: repetir números do
+		// contexto do cluster), o default do Ollama (0.8) gera respostas
+		// imprecisas mesmo com o dado correto fornecido.
+		"temperature": 0.2,
+	})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/api/chat/completions", bytes.NewReader(body))
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if c.apiKey != "" {
+		req.Header.Set("Authorization", "Bearer "+c.apiKey)
+	}
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 300 {
+		return "", fmt.Errorf("openwebui retornou status %d", resp.StatusCode)
+	}
+	var parsed struct {
+		Choices []struct {
+			Message chatMsg `json:"message"`
+		} `json:"choices"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&parsed); err != nil {
+		return "", err
+	}
+	if len(parsed.Choices) == 0 {
+		return "", fmt.Errorf("resposta do LLM sem choices")
+	}
+	return parsed.Choices[0].Message.Content, nil
+}
+
+var (
+	chat          llmClient
+	chatModel     string
+	chatMaxMsgs   = 20
+	chatRateMu    sync.Mutex
+	chatRateHits  = map[string][]time.Time{}
+	chatRateLimit = 20 // requisições por janela de 5 min, por usuário
+)
+
+// initChat monta o cliente do LLM configurado. Isolar essa escolha aqui
+// mantém o resto do backend agnóstico a qual serviço realmente responde o chat.
+func initChat() {
+	chatModel = os.Getenv("CHAT_MODEL")
+	if chatModel == "" {
+		chatModel = "llama3.2:1b"
+	}
+	if n, err := strconv.Atoi(os.Getenv("CHAT_HISTORY_MAX_MESSAGES")); err == nil && n > 0 {
+		chatMaxMsgs = n
+	}
+	if n, err := strconv.Atoi(os.Getenv("CHAT_RATE_LIMIT_PER_MIN")); err == nil && n > 0 {
+		chatRateLimit = n
+	}
+	openwebuiURL := os.Getenv("OPENWEBUI_URL")
+	if openwebuiURL == "" {
+		openwebuiURL = "http://openwebui-svc:8080"
+	}
+	chat = &openWebUIClient{
+		baseURL:    openwebuiURL,
+		apiKey:     os.Getenv("OPENWEBUI_API_KEY"),
+		httpClient: &http.Client{Timeout: 60 * time.Second},
+	}
+}
+
+// chatRateAllow limita por username (não por IP, como o rate limit de login)
+// pois o custo real aqui é o LLM sendo chamado repetidamente por um usuário já autenticado.
+func chatRateAllow(username string) bool {
+	chatRateMu.Lock()
+	defer chatRateMu.Unlock()
+	now := time.Now()
+	cutoff := now.Add(-5 * time.Minute)
+	hits := chatRateHits[username]
+	kept := hits[:0]
+	for _, t := range hits {
+		if t.After(cutoff) {
+			kept = append(kept, t)
+		}
+	}
+	if len(kept) >= chatRateLimit {
+		chatRateHits[username] = kept
+		return false
+	}
+	chatRateHits[username] = append(kept, now)
+	return true
+}
+
+func handleChatStatus(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]bool{"enabled": chatEnabled()})
+}
+
+func handleChatSend(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", 405)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	claims := r.Context().Value(claimsCtxKey).(*TokenClaims)
+
+	if !chatEnabled() {
+		http.Error(w, "chat desabilitado pelo administrador", 503)
+		return
+	}
+	if !chatRateAllow(claims.Username) {
+		http.Error(w, "muitas mensagens em pouco tempo, aguarde alguns minutos", 429)
+		return
+	}
+	if db == nil {
+		http.Error(w, "banco não configurado", 500)
+		return
+	}
+	if chat == nil {
+		http.Error(w, "chat não inicializado", 500)
+		return
+	}
+
+	var body struct {
+		SessionID string `json:"session_id"`
+		Message   string `json:"message"`
+		Cluster   string `json:"cluster,omitempty"`
+		Namespace string `json:"namespace,omitempty"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || strings.TrimSpace(body.Message) == "" {
+		http.Error(w, "mensagem obrigatória", 400)
+		return
+	}
+	if body.SessionID == "" {
+		body.SessionID = newSessionID()
+	}
+
+	if _, err := db.Exec(`INSERT INTO chat_messages (username, session_id, role, content) VALUES ($1,$2,'user',$3)`,
+		claims.Username, body.SessionID, body.Message); err != nil {
+		http.Error(w, "erro ao salvar mensagem", 500)
+		return
+	}
+
+	rows, err := db.Query(`SELECT role, content FROM chat_messages
+		WHERE username=$1 AND session_id=$2 ORDER BY created_at DESC LIMIT $3`,
+		claims.Username, body.SessionID, chatMaxMsgs)
+	if err != nil {
+		http.Error(w, "erro ao carregar histórico", 500)
+		return
+	}
+	var history []chatMsg
+	for rows.Next() {
+		var m chatMsg
+		rows.Scan(&m.Role, &m.Content)
+		history = append(history, m)
+	}
+	rows.Close()
+	for i, j := 0, len(history)-1; i < j; i, j = i+1, j-1 {
+		history[i], history[j] = history[j], history[i]
+	}
+
+	// Instrução de precisão sempre presente (não só quando há contexto de
+	// cluster) — modelos pequenos como llama3.2:1b tendem a "arredondar"/
+	// inventar números e elaborar demais mesmo com dado correto fornecido.
+	history = append([]chatMsg{{
+		Role: "system",
+		Content: "Você é um assistente técnico direto e preciso. Responda de forma curta e objetiva. " +
+			"Baseie-se apenas nos fatos fornecidos no contexto desta conversa; nunca invente, arredonde ou estime números — repita exatamente os valores dados.",
+	}}, history...)
+
+	if body.Cluster != "" {
+		if summary, ok := buildChatContext(claims, body.Cluster, body.Namespace); ok {
+			history = append([]chatMsg{{Role: "system", Content: summary}}, history...)
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 55*time.Second)
+	defer cancel()
+	reply, err := chat.ChatCompletion(ctx, chatModel, history)
+	if err != nil {
+		log.Printf("Erro ao chamar LLM: %v", err)
+		http.Error(w, "erro ao consultar o assistente", 502)
+		return
+	}
+
+	db.Exec(`INSERT INTO chat_messages (username, session_id, role, content) VALUES ($1,$2,'assistant',$3)`,
+		claims.Username, body.SessionID, reply)
+
+	json.NewEncoder(w).Encode(map[string]string{
+		"session_id": body.SessionID,
+		"reply":      reply,
+	})
+}
+
+func handleChatHistoryRouter(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		handleChatHistoryGet(w, r)
+	case http.MethodDelete:
+		handleChatHistoryDelete(w, r)
+	default:
+		http.Error(w, "Method Not Allowed", 405)
+	}
+}
+
+func handleChatHistoryGet(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	claims := r.Context().Value(claimsCtxKey).(*TokenClaims)
+	if db == nil {
+		json.NewEncoder(w).Encode([]chatMsg{})
+		return
+	}
+	sessionID := r.URL.Query().Get("session_id")
+	var rows *sql.Rows
+	var err error
+	if sessionID != "" {
+		rows, err = db.Query(`SELECT role, content FROM chat_messages WHERE username=$1 AND session_id=$2 ORDER BY created_at`,
+			claims.Username, sessionID)
+	} else {
+		rows, err = db.Query(`SELECT role, content FROM chat_messages WHERE username=$1 ORDER BY created_at`, claims.Username)
+	}
+	if err != nil {
+		json.NewEncoder(w).Encode([]chatMsg{})
+		return
+	}
+	defer rows.Close()
+	list := []chatMsg{}
+	for rows.Next() {
+		var m chatMsg
+		rows.Scan(&m.Role, &m.Content)
+		list = append(list, m)
+	}
+	json.NewEncoder(w).Encode(list)
+}
+
+func handleChatHistoryDelete(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	claims := r.Context().Value(claimsCtxKey).(*TokenClaims)
+	sessionID := r.URL.Query().Get("session_id")
+	if db != nil {
+		if sessionID != "" {
+			db.Exec(`DELETE FROM chat_messages WHERE username=$1 AND session_id=$2`, claims.Username, sessionID)
+		} else {
+			db.Exec(`DELETE FROM chat_messages WHERE username=$1`, claims.Username)
+		}
+	}
+	json.NewEncoder(w).Encode(map[string]string{"message": "ok"})
+}
+
+func handleAdminChatSettings(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	switch r.Method {
+	case http.MethodGet:
+		json.NewEncoder(w).Encode(map[string]bool{"enabled": chatEnabled()})
+	case http.MethodPost:
+		var body struct {
+			Enabled bool `json:"enabled"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			http.Error(w, "payload inválido", 400)
+			return
+		}
+		value := "0"
+		if body.Enabled {
+			value = "1"
+		}
+		if err := setAppSetting("chat_enabled", value); err != nil {
+			http.Error(w, "erro ao salvar configuração", 500)
+			return
+		}
+		claims := r.Context().Value(claimsCtxKey).(*TokenClaims)
+		auditLog(claims.Username, claims.Role, "chat_toggle", fmt.Sprintf("enabled=%v", body.Enabled), r.RemoteAddr)
+		json.NewEncoder(w).Encode(map[string]bool{"enabled": body.Enabled})
+	default:
+		http.Error(w, "Method Not Allowed", 405)
+	}
+}
+
 // ── Routers para thresholds e webhooks (GET/POST/DELETE no mesmo path) ─────────
 
 func handleThresholdsRouter(w http.ResponseWriter, r *http.Request) {
@@ -5278,6 +5722,7 @@ func main() {
 	initDB()
 	initAuth()
 	initGroups()
+	initChat()
 	initDockerHosts()
 	go detectDockerHostTypes()
 	go cleanRateLimiter()
@@ -5337,6 +5782,10 @@ func main() {
 	http.HandleFunc("/api/dashboards",           authMiddleware(handleGetDashboards))
 	http.HandleFunc("/api/dashboards/save",    authMiddleware(handleSaveDashboard))
 	http.HandleFunc("/api/dashboards/delete",  authMiddleware(handleDeleteDashboard))
+	// dev não tem acesso ao chat (mesmo padrão de /api/nodes)
+	http.HandleFunc("/api/chat",         readerOrAdminOnly(handleChatSend))
+	http.HandleFunc("/api/chat/history", readerOrAdminOnly(handleChatHistoryRouter))
+	http.HandleFunc("/api/chat/status",  readerOrAdminOnly(handleChatStatus))
 
 	// Somente administration
 	http.HandleFunc("/api/auth/users",            adminOnly(handleGetUsers))
@@ -5357,6 +5806,7 @@ func main() {
 	http.HandleFunc("/api/admin/apply",       adminOnly(handleAdminApply))
 	http.HandleFunc("/api/admin/docker-host",    adminOnly(handleAdminDockerHost))
 	http.HandleFunc("/api/admin/cluster/delete", adminOnly(handleAdminDeleteCluster))
+	http.HandleFunc("/api/admin/chat/settings",  adminOnly(handleAdminChatSettings))
 
 	// Novos endpoints
 	http.HandleFunc("/api/topology",          readerOrAdminOnly(handleTopology))

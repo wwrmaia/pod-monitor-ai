@@ -105,15 +105,27 @@ else
   warn "JWT Secret já existe — mantido sem alteração."
 fi
 
+apply k8s/compose/postgres.yaml
+apply k8s/compose/ollama.yaml
+apply k8s/compose/openwebui.yaml
 apply k8s/compose/backend.yaml
 apply k8s/compose/frontend.yaml
 success "Manifests aplicados."
 
 # ── 5. Aguardar pods ──────────────────────────────────────────────────────────
 info "Aguardando pods ficarem prontos..."
-$KUBECTL wait deployment/backend deployment/frontend \
-  -n "${NAMESPACE}" --for=condition=Available --timeout=180s
+$KUBECTL wait deployment/postgres deployment/ollama deployment/openwebui deployment/backend deployment/frontend \
+  -n "${NAMESPACE}" --for=condition=Available --timeout=300s
 success "Pods prontos!"
+
+# ── 5b. Baixar modelo de LLM no Ollama ────────────────────────────────────────
+# Idempotente: pull de um modelo já presente é um no-op, então é seguro
+# reaplicar este passo em execuções futuras do deploy.sh.
+info "Baixando modelo de LLM padrão no Ollama (pode levar alguns minutos)..."
+$KUBECTL delete job/ollama-pull-job -n "${NAMESPACE}" --ignore-not-found >/dev/null 2>&1
+apply k8s/compose/ollama-pull-job.yaml
+$KUBECTL wait --for=condition=complete job/ollama-pull-job -n "${NAMESPACE}" --timeout=600s
+success "Modelo de LLM disponível."
 
 # ── 6. Exportar kubeconfig ────────────────────────────────────────────────────
 info "Exportando kubeconfig..."

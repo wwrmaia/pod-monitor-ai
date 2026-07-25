@@ -1004,6 +1004,104 @@ paths:
         "200":
           description: Dashboard excluído
 
+  # ── Chat de IA ──────────────────────────────────────────────────────────────
+  /api/chat:
+    post:
+      summary: Enviar mensagem ao assistente de IA
+      description: >
+        Requer papel administration ou reader (dev não tem acesso, 403).
+        Se `cluster` for informado e permitido pelo RBAC do usuário, um
+        resumo do estado do cluster/namespace (nodes, contagem de pods e
+        containers, pods com problema, top 3 pods por uso de CPU/memória)
+        é injetado como contexto do assistente.
+      tags: [Chat]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [message]
+              properties:
+                session_id: { type: string }
+                message:    { type: string }
+                cluster:    { type: string, description: "Cluster selecionado no Monitor; usado para injetar contexto de status, se permitido pelo RBAC do usuário." }
+                namespace:  { type: string, description: "Namespace selecionado no Monitor (vazio = todos os namespaces)." }
+      responses:
+        "200":
+          description: Resposta do assistente
+        "403":
+          description: Papel dev não tem acesso ao chat
+        "503":
+          description: Chat desabilitado pelo administrador
+
+  /api/chat/history:
+    get:
+      summary: Obter histórico de chat do usuário autenticado
+      description: Requer papel administration ou reader (dev não tem acesso, 403).
+      tags: [Chat]
+      parameters:
+        - name: session_id
+          in: query
+          schema: { type: string }
+      responses:
+        "200":
+          description: Lista de mensagens
+        "403":
+          description: Papel dev não tem acesso ao chat
+    delete:
+      summary: Limpar histórico de chat do usuário autenticado
+      description: Requer papel administration ou reader (dev não tem acesso, 403).
+      tags: [Chat]
+      parameters:
+        - name: session_id
+          in: query
+          schema: { type: string }
+      responses:
+        "200":
+          description: Histórico removido
+        "403":
+          description: Papel dev não tem acesso ao chat
+
+  /api/chat/status:
+    get:
+      summary: Consultar se o chat de IA está habilitado globalmente
+      description: Requer papel administration ou reader (dev não tem acesso, 403).
+      tags: [Chat]
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  enabled: { type: boolean }
+        "403":
+          description: Papel dev não tem acesso ao chat
+
+  /api/admin/chat/settings:
+    get:
+      summary: Obter estado do kill-switch de chat (admin)
+      tags: [Chat, Admin]
+      responses:
+        "200":
+          description: Estado atual
+    post:
+      summary: Habilitar/desabilitar o chat de IA globalmente (admin)
+      tags: [Chat, Admin]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [enabled]
+              properties:
+                enabled: { type: boolean }
+      responses:
+        "200":
+          description: Configuração salva
+
   # ── Admin ───────────────────────────────────────────────────────────────────
   /api/admin/validate:
     post:

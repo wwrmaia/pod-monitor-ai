@@ -27,7 +27,9 @@
 23. [Segurança](#23-segurança)
 24. [Paginação de APIs](#24-paginação-de-apis)
 25. [Documentação OpenAPI / Swagger UI](#25-documentação-openapi--swagger-ui)
-26. [Changelog](#26-changelog)
+26. [Fork pod-monitor-ai](#26-fork-pod-monitor-ai)
+27. [Chat de IA (Ollama + OpenWebUI)](#27-chat-de-ia-ollama--openwebui)
+28. [Changelog](#28-changelog)
 
 ---
 
@@ -94,19 +96,22 @@ O **Pod Monitor** é um dashboard de monitoramento de infraestrutura que consoli
 
 ## 3. Implantação Kubernetes
 
-Todos os recursos residem no namespace `pod-monitor`.
+Todos os recursos residem, por padrão, no namespace `pod-monitor`. **Neste fork (`pod-monitor-ai`)**, quando implantado no mesmo cluster que o `pod-monitor` original, os manifestos nativos foram re-namespaçados para `pod-monitor-ai` (com RBAC cluster-scoped renomeado para `pod-monitor-ai-role`/`pod-monitor-ai-binding` e NodePort do frontend movido para `30081`) para evitar colisão — confira o campo `namespace:` real em cada `k8s/*.yaml` antes de assumir `pod-monitor`.
 
 ### Manifestos
 
 ```
 k8s/
-├── namespace.yaml       # Cria o namespace pod-monitor
-├── rbac.yaml            # ServiceAccount, ClusterRole, ClusterRoleBinding, Role, RoleBinding
-├── postgres.yaml        # Secret, PVC, Deployment e Service do PostgreSQL
-├── backend.yaml         # Deployment + Service do backend (+ sidecar docker-socket-proxy)
-├── frontend.yaml        # Deployment + Service do frontend
-├── ingress.yaml         # Ingress nginx (host: pod-monitor.local)
-└── network-policy.yaml  # NetworkPolicy restringindo tráfego entre pods (requer CNI compatível)
+├── namespace.yaml         # Cria o namespace
+├── rbac.yaml              # ServiceAccount, ClusterRole, ClusterRoleBinding, Role, RoleBinding
+├── postgres.yaml          # Secret, PVC, Deployment e Service do PostgreSQL
+├── backend.yaml           # Deployment + Service do backend (+ sidecar docker-socket-proxy)
+├── frontend.yaml          # Deployment + Service do frontend
+├── ingress.yaml           # Ingress nginx
+├── network-policy.yaml    # NetworkPolicy restringindo tráfego entre pods (requer CNI compatível)
+├── ollama.yaml             # [opcional] PVC + Deployment + Service do Ollama (chat de IA)
+├── openwebui.yaml          # [opcional] PVC + Deployment + Service do OpenWebUI (chat de IA)
+└── ollama-pull-job.yaml    # [opcional] Job que baixa o modelo padrão (llama3.2:1b)
 ```
 
 ### Ordem de aplicação
@@ -119,6 +124,11 @@ kubectl apply -f k8s/backend.yaml
 kubectl apply -f k8s/frontend.yaml
 kubectl apply -f k8s/ingress.yaml
 kubectl apply -f k8s/network-policy.yaml   # opcional, requer Calico/Cilium/Weave
+
+# Opcional: chat de IA (ver seção 27 — requer bootstrap manual do OpenWebUI)
+kubectl apply -f k8s/ollama.yaml
+kubectl apply -f k8s/openwebui.yaml
+kubectl apply -f k8s/ollama-pull-job.yaml   # após o Deployment do ollama estar Ready
 ```
 
 ### Helm Chart
@@ -156,6 +166,11 @@ helm upgrade pod-monitor helm/pod-monitor -n pod-monitor -f helm/pod-monitor/val
 | `ingress.enabled` | Cria Ingress | `true` |
 | `ingress.host` | Hostname do Ingress | `pod-monitor.local` |
 | `openshift.enabled` | Cria Route em vez de Ingress | `false` |
+| `ollama.enabled` | Implanta o Ollama (chat de IA) | `false` |
+| `ollama.model` | Modelo baixado pelo Job de pull | `llama3.2:1b` |
+| `ollama.storage.size` | Tamanho do PVC do Ollama (pesos de modelo) | `20Gi` |
+| `openwebui.enabled` | Implanta o OpenWebUI (chat de IA) | `false` |
+| `openwebui.apiKeySecret` | Secret com `api-key`/`webui-secret-key` do OpenWebUI (bootstrap manual, ver seção 27) | `""` |
 
 > **`frontend.backendHost`** é injetado como variável de ambiente no container Nginx. Em Kubernetes o padrão `backend-svc` é sempre correto. Em docker-compose, o `docker-compose.hub.yml` define `BACKEND_HOST=backend` automaticamente.
 
@@ -429,6 +444,18 @@ Criados automaticamente se não existirem no banco:
 |--------|----------|------|-----------|
 | GET | `/api/sse/events` | auth | Stream SSE — eventos `summary` (alertas) e `topology_refresh` (topologia) |
 
+### Chat de IA (readerOrAdmin — `dev` sem acesso)
+
+Ver seção 27 para arquitetura completa (Ollama/OpenWebUI, contexto de cluster, RBAC).
+
+| Método | Endpoint | Descrição |
+|--------|----------|-----------|
+| POST | `/api/chat` | Envia mensagem `{session_id, message, cluster?, namespace?}`; `cluster`/`namespace` opcionais injetam contexto do estado do cluster no prompt |
+| GET | `/api/chat/history?session_id=X` | Histórico da sessão do usuário autenticado |
+| DELETE | `/api/chat/history?session_id=X` | Limpa o histórico da sessão |
+| GET | `/api/chat/status` | `{"enabled": bool}` — estado do kill-switch de admin |
+| GET/POST | `/api/admin/chat/settings` | (adminOnly) Consulta/altera o kill-switch global do chat |
+
 ### Administração avançada (adminOnly)
 
 | Método | Endpoint | Descrição |
@@ -602,6 +629,28 @@ Constraint UNIQUE em `(cluster, namespace)`. Hierarquia de lookup: `cluster+name
 | `action` | TEXT | Código da ação (ver seção 19) |
 | `detail` | TEXT | Detalhes da ação (alvo, parâmetros) |
 | `ip` | TEXT | IP de origem da requisição |
+
+#### `chat_messages` (fork `pod-monitor-ai`)
+
+| Coluna | Tipo | Descrição |
+|--------|------|-----------|
+| `id` | BIGSERIAL PK | Autoincrement |
+| `username` | TEXT | Dono da conversa |
+| `session_id` | TEXT | ID da sessão de chat |
+| `role` | TEXT | `user` ou `assistant` |
+| `content` | TEXT | Texto da mensagem |
+| `created_at` | TEXT | ISO 8601 UTC |
+
+Índices: `(username, created_at)` e `(session_id, created_at)`. Limpeza automática: registros com mais de 7 dias, junto com `pod_snapshots`, a cada 6 horas. O contexto de cluster injetado no chat (resumo de nodes/pods, ver seção 27) **não** é persistido aqui — é montado do zero a cada mensagem.
+
+#### `app_settings` (fork `pod-monitor-ai`)
+
+| Coluna | Tipo | Descrição |
+|--------|------|-----------|
+| `key` | TEXT PK | Nome da configuração |
+| `value` | TEXT | Valor |
+
+Tabela chave/valor genérica. Hoje só guarda `chat_enabled` (`"0"`/`"1"`, kill-switch global do chat), mas serve para qualquer toggle global futuro sem precisar criar tabela nova a cada vez.
 
 ---
 
@@ -2168,7 +2217,7 @@ Carrega o Swagger UI via CDN e aponta para `/openapi.yaml`. Permite explorar, te
 
 ### Cobertura
 
-A spec cobre todos os 40+ endpoints organizados em 11 tags:
+A spec cobre todos os 40+ endpoints organizados em 12 tags:
 
 | Tag | Endpoints |
 |-----|-----------|
@@ -2183,10 +2232,75 @@ A spec cobre todos os 40+ endpoints organizados em 11 tags:
 | Dashboard | Resumo, timeseries e layouts salvos |
 | Audit | Audit log, webhooks e thresholds |
 | SSE | Server-Sent Events |
+| Chat | Chat de IA (mensagens, histórico, kill-switch — ver seção 27) |
 
 ---
 
-## 26. Changelog
+## 26. Fork pod-monitor-ai
+
+Este repositório é um **fork independente** do `pod-monitor` original, criado especificamente para receber um módulo de IA (chat com LLM local) sem impactar o projeto de monitoramento original. Compartilha o mesmo código-fonte/arquitetura, mas tem histórico git próprio e, quando implantado nativamente no mesmo cluster que o `pod-monitor` original, usa namespace/RBAC/NodePort próprios (`pod-monitor-ai`, `pod-monitor-ai-role`/`pod-monitor-ai-binding`, NodePort `30081`) para evitar colisão — ver seção 3.
+
+A funcionalidade adicionada neste fork até o momento é o chat de IA (seção 27). O restante da documentação (seções 1-25) descreve o produto base, compartilhado entre os dois repositórios.
+
+## 27. Chat de IA (Ollama + OpenWebUI)
+
+### Visão geral
+
+Assistente de chat via LLM local, acessível como um **widget flutuante** (não uma aba) no canto inferior direito da tela — visível apenas se dois controles independentes estiverem ligados:
+
+- **Kill-switch de admin** (global, servidor): tabela `app_settings`, chave `chat_enabled`, desligado por padrão. Configurável na aba Admin ou via `GET/POST /api/admin/chat/settings`.
+- **Preferência por usuário** (local): `localStorage('pm_ai_chat_enabled')`, ligado por padrão, alternável por um botão no header — não persiste entre sessões de forma centralizada, é só do navegador.
+
+O perfil **`dev` não tem acesso ao chat** — restrição fixa no código (`/api/chat*` usa o mesmo middleware `readerOrAdminOnly` já aplicado a `/api/nodes`), não é uma opção configurável.
+
+### Arquitetura
+
+Ollama (runtime do LLM) e OpenWebUI (camada de API compatível com OpenAI, na frente do Ollama) rodam como serviços internos ao cluster — nenhum dos dois tem rota de Ingress. O backend Go é o único ponto de contato: autentica o usuário, verifica o kill-switch, persiste o histórico em PostgreSQL, e faz proxy da conversa para a API do OpenWebUI. O acesso ao LLM fica isolado atrás de uma interface Go (`llmClient`), permitindo trocar o backend de IA (ex: falar direto com o Ollama, sem o OpenWebUI) sem alterar o handler HTTP, o banco ou o frontend.
+
+Modelo padrão: `llama3.2:1b` (pequeno, roda em CPU). A chamada ao LLM usa `temperature: 0.2` (mais baixa que o padrão do Ollama, 0.8) — modelos pequenos ficam bem menos precisos ao repetir números/fatos do contexto fornecido com temperature alta.
+
+### Endpoints
+
+Ver seção 5 ("Chat de IA") para a tabela de rotas.
+
+### Contexto de cluster (grounding)
+
+Se o frontend enviar `cluster`/`namespace` no `POST /api/chat` — sempre os valores atualmente selecionados na aba Monitor, sem seletor próprio no widget — e o RBAC do usuário permitir, o backend monta um resumo do estado do cluster e injeta como mensagem `system` **antes de cada resposta**, nunca persistido no banco (montado do zero a cada mensagem, sempre reflete o estado atual):
+
+```
+Contexto do cluster atual (cluster=X, namespace=Y):
+- Nodes: N total, R prontos, U não-prontos.
+- Pods: P no total, C containers no total.
+- Pods com problema (até 10 exibidos, M no total):
+  - namespace/pod — fase: CrashLoopBackOff — node: X
+- Top 3 pods por uso de memória: ...
+- Top 3 pods por uso de CPU: ...
+```
+
+"Pod com problema" = fase diferente de `Running`/`Succeeded`. A fase já vem sobrescrita pelo backend com a razão real de espera do container (`CrashLoopBackOff`, `ImagePullBackOff` etc.) quando aplicável — nenhum campo novo precisou ser adicionado ao endpoint `/api/resources` existente para isso funcionar.
+
+Uma segunda mensagem `system`, sempre presente (mesmo sem `cluster` selecionado), instrui o modelo a ser preciso e nunca inventar/arredondar números.
+
+**RBAC**: como o `dev` já não acessa o chat, quem chega até a montagem do contexto é sempre `administration`/`reader` — papéis sem restrição de cluster/namespace. As checagens de RBAC (`devAllowedCluster`/`devAllowedNamespace`) são mantidas mesmo assim, como defesa em profundidade.
+
+### Deploy
+
+Ver seção 3 para a lista de manifestos (`k8s/ollama.yaml`, `k8s/openwebui.yaml`, `k8s/ollama-pull-job.yaml`) e os values do Helm (`ollama.*`, `openwebui.*`).
+
+**Bootstrap manual obrigatório do OpenWebUI**: mesmo com `WEBUI_AUTH=false` (que só desliga a *tela* de login), a API `/api/chat/completions` exige um Bearer token. É preciso criar o primeiro usuário via `POST /api/v1/auths/signup` (vira admin automaticamente) e salvar o token retornado num Secret (`openwebui-secrets`, chave `api-key`), referenciado por `OPENWEBUI_API_KEY` no backend. Uma `WEBUI_SECRET_KEY` fixa (mesmo Secret, chave `webui-secret-key`) também é obrigatória — sem ela, o OpenWebUI assina os JWTs com uma chave aleatória gerada a cada restart do processo, invalidando qualquer token emitido antes mesmo com os dados persistidos em disco. Os comandos exatos estão comentados no topo de `k8s/openwebui.yaml`.
+
+**Primeiro start do OpenWebUI leva ~7 minutos** (baixa um modelo de embeddings do HuggingFace para o recurso de RAG, mesmo não sendo usado pelo chat hoje) — o `startupProbe` do Deployment já contempla essa espera.
+
+**`openwebui-data` precisa ser um PVC real, não `emptyDir`** — sem persistência, o usuário/API key criados no bootstrap somem a cada restart do pod, quebrando `OPENWEBUI_API_KEY` até um novo bootstrap manual.
+
+### Limitações conhecidas
+
+- NetworkPolicy restringindo o tráfego a Ollama/OpenWebUI só tem efeito se o CNI do cluster suportar (Calico/Cilium/Weave) — não é o caso de um minikube padrão com driver Docker.
+- O token da API key do OpenWebUI é um JWT de sessão (~28 dias de validade) — a feature de API keys permanentes vem desabilitada por padrão nesse componente.
+- Modelos pequenos como `llama3.2:1b` podem cometer pequenos erros ao repetir números do contexto mesmo com `temperature` baixa (ex.: contagem de containers) — não é bug do código, é limitação inerente do tamanho do modelo.
+- Escopo atual do chat é leitura/análise do estado do cluster; não há (ainda) um agente que envie alertas/relatórios proativamente para Teams, Telegram ou e-mail — cogitado como extensão futura, não implementado.
+
+## 28. Changelog
 
 ### v0.6.1 — 2026-07-17
 
@@ -2285,9 +2399,12 @@ pod-monitor/
 │   ├── frontend.yaml
 │   ├── ingress.yaml         # TLS e security headers via nginx ingress
 │   ├── network-policy.yaml  # NetworkPolicy (requer CNI compatível)
-│   └── example-quota.yaml   # ResourceQuota + LimitRange de exemplo (testes)
+│   ├── example-quota.yaml   # ResourceQuota + LimitRange de exemplo (testes)
+│   ├── ollama.yaml           # [opcional] Chat de IA — Ollama (ver seção 27)
+│   ├── openwebui.yaml        # [opcional] Chat de IA — OpenWebUI (bootstrap comentado no topo)
+│   └── ollama-pull-job.yaml  # [opcional] Job de download do modelo padrão
 ├── helm/
-│   └── pod-monitor/         # Helm chart multi-ambiente (v0.5.0)
+│   └── pod-monitor/         # Helm chart multi-ambiente (inclui templates opcionais ollama/openwebui)
 ├── scripts/
 │   └── migrate-sqlite-to-postgres.sh  # Migração de dados SQLite → PostgreSQL
 ├── docs/

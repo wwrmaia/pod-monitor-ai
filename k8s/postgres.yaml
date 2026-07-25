@@ -2,7 +2,7 @@ apiVersion: v1
 kind: Secret
 metadata:
   name: postgres-secret
-  namespace: pod-monitor
+  namespace: pod-monitor-ai
 type: Opaque
 stringData:
   # Troque os valores abaixo antes de aplicar em produção.
@@ -16,7 +16,7 @@ apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
   name: postgres-data
-  namespace: pod-monitor
+  namespace: pod-monitor-ai
 spec:
   accessModes:
     - ReadWriteOnce
@@ -28,7 +28,7 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: postgres
-  namespace: pod-monitor
+  namespace: pod-monitor-ai
 spec:
   replicas: 1
   selector:
@@ -77,11 +77,16 @@ spec:
               command: ["pg_isready", "-U", "podmonitor", "-d", "podmonitor"]
             initialDelaySeconds: 15
             periodSeconds: 30
+            # Default do k8s (1s) é curto demais quando o nó tem I/O concorrente
+            # pesado (ex: download do modelo de embeddings do OpenWebUI) —
+            # visto derrubar o Postgres em restart-loop nesse cenário.
+            timeoutSeconds: 10
           readinessProbe:
             exec:
               command: ["pg_isready", "-U", "podmonitor", "-d", "podmonitor"]
             initialDelaySeconds: 5
             periodSeconds: 10
+            timeoutSeconds: 10
       volumes:
         - name: postgres-data
           persistentVolumeClaim:
@@ -91,7 +96,7 @@ apiVersion: v1
 kind: Service
 metadata:
   name: postgres-svc
-  namespace: pod-monitor
+  namespace: pod-monitor-ai
 spec:
   selector:
     app: postgres

@@ -15,6 +15,7 @@ Dashboard de monitoramento de infraestrutura Kubernetes (estilo Grafana) que con
 - Webhooks de alerta com retry e backoff exponencial
 - Modo NOC — rotação automática de cluster/módulo para painéis de TV
 - Monitoramento de containers Docker/Podman, inclusive daemons externos ao cluster
+- **Chat de IA (opcional)** — assistente via LLM local (Ollama + OpenWebUI), com contexto do cluster/namespace selecionado (nodes, pods com problema, top consumo de CPU/memória); kill-switch de admin + preferência por usuário; não disponível para o perfil `dev`. Ver seção "AI Chat" em `CLAUDE.md` para deploy e configuração.
 
 ## Tecnologias
 
